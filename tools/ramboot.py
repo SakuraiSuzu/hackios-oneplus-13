@@ -138,7 +138,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     gesture_test: bool = False, gesture_timing: bool = False, motion_profile: bool = False,
                     camera_mode_check: bool = False,
                     camera_receiver_check: bool = False, perf_trial: str | None = None,
-                    haptic: str | None = None, camera_burst: str | None = None) -> str:
+                    haptic: str | None = None, camera_burst: str | None = None,
+                    brightness_dcs: bool = False, keep_aperture: bool = False) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
         if display_buffering is not None and display_buffering != scanout:
@@ -184,7 +185,7 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
     if display_buffering is not None:
         if not (adaptive and rebalance and recover and window in DISPLAY_WINDOWS and display == "native-4x"):
             raise ValueError("adaptive-display requires native-4x and a 14 or 16 GiB window")
-        cmdline += f" gpu_coherent=1 gpu_recover=1 fb_dcs=0 fb_flip={DISPLAY_BUFFERING[display_buffering]}"
+        cmdline += f" gpu_coherent=1 gpu_recover=1 fb_dcs={4 if brightness_dcs else 0} fb_flip={DISPLAY_BUFFERING[display_buffering]}"
         if protect_frame_source:
             cmdline += " dodge_surface_hold=1"
         if adaptive_refresh:
@@ -217,6 +218,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
             cmdline += " " + BATTERY_ARGS
         if speakers:
             cmdline += " dodge_sound=1"
+        if keep_aperture:
+            cmdline += " dodge_keep_aperture=1"
         if haptic:
             cmdline += f" dodge_haptic={HAPTIC_MODES[haptic]}"
         if boot_utc is not None:
@@ -356,8 +359,10 @@ def encode_xnup_payload(
     kernel = kernel_path.read_bytes()
     window = window_bytes(memsize_hex) if memsize_hex else 0
     if window == EXTENDED_WINDOW:
-        required = {"dodge_kmem=1", NATIVE_UI_ARG, "fb_dcs=0", "gpu_recover=1", "gpu_coherent=1"}
-        if (not required.issubset(args) or not any(s.startswith("fb_flip=") for s in args) or
+        required = {"dodge_kmem=1", NATIVE_UI_ARG, "gpu_recover=1", "gpu_coherent=1"}
+        dcs = [s for s in args if s.startswith("fb_dcs=")]
+        if (not required.issubset(args) or dcs not in (["fb_dcs=0"], ["fb_dcs=4"]) or
+                not any(s.startswith("fb_flip=") for s in args) or
                 len({s.split("=", 1)[0] for s in args}) != len(args) or len(cmdline.encode()) >= 896):
             raise ValueError("16 GiB requires the native-4x adaptive-display settings")
         if EXTENDED_MARKER not in kernel:
@@ -443,10 +448,10 @@ def encode_xnup_payload(
         if len(flips) != 1 or flips[0] not in {f"fb_flip={n}" for n in DISPLAY_BUFFERING.values()}:
             raise ValueError("expected a single fb_flip=0, 1 or 2")
         if flips != ["fb_flip=0"]:
-            if (scales != [NATIVE_UI_ARG] or [a for a in args if a.startswith("fb_dcs=")] != ["fb_dcs=0"]
+            if (scales != [NATIVE_UI_ARG] or [a for a in args if a.startswith("fb_dcs=")] not in (["fb_dcs=0"], ["fb_dcs=4"])
                     or any(a.startswith(("fb_dim=", "fb_dpu_scale=", "fb_idle_probe="))
                            and not a.endswith("=0") for a in args)):
-                raise ValueError("display buffering needs native-4x, fb_dcs=0 and no other display overrides")
+                raise ValueError("display buffering needs native-4x, fb_dcs=0 (or 4) and no other display overrides")
             if DOUBLE_BUFFER_MARKER not in kernel:
                 raise ValueError("kernel lacks OnePlus 13 display buffering support")
     helper = root_apfs_path.read_bytes()
@@ -844,6 +849,14 @@ def main() -> int:
                             help="Read battery state with the .402 ADSP on md0; cold reboot after return")
         parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")
         parser.add_argument("--speakers", action="store_true", help="Use the shared .402 DSP and AW88230 pair")
+        parser.add_argument("--brightness-dcs", action="store_true",
+                            help="Send the brightness slider to the panel as DCS 0x51 (fb_dcs=4) instead of ignoring it")
+        parser.add_argument("--keep-aperture", action="store_true",
+                            help="Keep iOS's SystemAperture instead of suppressing it for the single hole")
+        parser.add_argument("--mic", action="store_true",
+                            help="Start the LPASS DMIC capture path (mic=1) for Voice Memos")
+        parser.add_argument("--mic-sweep", action="store_true",
+                            help="Try every codec-DMA/DMIC binding until one yields live samples (mic_sweep=1)")
         parser.add_argument("--haptic", choices=HAPTIC_MODES,
                             help="PMIH010X: read only, one two-period pulse, or bounded iOS actuator events")
         parser.add_argument("--gesture-test", action="store_true", help="Enable the finite test job in a RAM-only helper")
@@ -890,7 +903,12 @@ def main() -> int:
                 haptic=args.haptic, camera_burst=args.camera_burst,
                 battery_dsp=args.battery_dsp, boot_utc=args.boot_utc, speakers=args.speakers, gesture_test=args.gesture_test,
                 gesture_timing=args.gesture_timing, motion_profile=args.motion_profile, perf_trial=args.perf_trial,
+                brightness_dcs=args.brightness_dcs, keep_aperture=args.keep_aperture,
             )
+        if getattr(args, "mic", False):
+            args.cmdline += " mic=1"
+        if getattr(args, "mic_sweep", False):
+            args.cmdline += " mic=1 mic_sweep=1 mic_combo=0"
 
     if args.cmd == "build-payload":
         build_xnup_payload(

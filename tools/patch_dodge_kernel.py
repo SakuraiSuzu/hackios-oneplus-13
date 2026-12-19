@@ -1716,6 +1716,43 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 \tfFramePauses = fFrameLongest = 0;""")
 
 
+def patch_mic_gate(upstream_drivers: Path) -> None:
+    """Let the capture graphs prepare as soon as the ADSP is up.
+
+    annibale_mic.c waits for both the ADSP and a *playing* AudioReach stream before it
+    votes the LPASS clocks. On the phone nothing plays at boot, so every attempt returned
+    early and the binding sweep burned through all 34 DMIC combos inside two seconds
+    ("combo N refused to start"), leaving nothing to try once AudioReach came up.
+    """
+    mic_c = upstream_drivers / "annibale_mic.c"
+    replace_once(
+        mic_c,
+        "\tif (!annibale_adsp_is_hw_up() || !annibale_audio_reach_is_active()) {\n\t\treturn false;\n\t}",
+        "\t/* dodge: the capture graphs need the DSP, not a playback stream. */\n"
+        "\tif (!annibale_adsp_is_hw_up()) {\n"
+        "\t\tstatic bool adsp_wait_logged;\n\n"
+        "\t\tif (!adsp_wait_logged) {\n"
+        "\t\t\tadsp_wait_logged = true;\n"
+        "\t\t\tsay(\"mic: the ADSP is not up yet, the capture waits for it\\n\");\n"
+        "\t\t}\n"
+        "\t\treturn false;\n"
+        "\t}\n"
+        "\tif (!annibale_audio_reach_is_active()) {\n"
+        "\t\tstatic bool idle_logged;\n\n"
+        "\t\tif (!idle_logged) {\n"
+        "\t\t\tidle_logged = true;\n"
+        "\t\t\tsay(\"mic: AudioReach is idle, the capture starts anyway (dodge)\\n\");\n"
+        "\t\t}\n"
+        "\t}",
+    )
+    replace_once(
+        mic_c,
+        "\t\t\t\tif (mic_sweep && mic_combo_idx + 1 < (uint32_t)(sizeof(mic_combos) / sizeof(mic_combos[0]))\n",
+        "\t\t\t\tif (mic_sweep && mic_hw_prepared && mic_combo_idx + 1 <"
+        " (uint32_t)(sizeof(mic_combos) / sizeof(mic_combos[0]))\n",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2 and not (len(sys.argv) in (4, 6) and sys.argv[2] == "--power-source" and
                                   (len(sys.argv) == 4 or sys.argv[4] == "--speaker-source")):
@@ -1728,6 +1765,7 @@ def main() -> int:
     upstream_drivers = xfiles / "bsd" / "dev" / "annibale"
     iokit = xfiles / "iokit" / "Kernel"
     patch_ramboot_memory(kdir, repo_root)
+    patch_mic_gate(upstream_drivers)
 
     # 0. Copy Synaptics S3910 touch driver and add it to 04-bsd%conf%files.patch
     touch_driver = Path("bsd/dev/dodge/dodge_synaptics.c")
