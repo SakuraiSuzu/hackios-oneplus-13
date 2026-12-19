@@ -1760,6 +1760,133 @@ def patch_mic_gate(upstream_drivers: Path) -> None:
     )
 
 
+def patch_night_shift(iokit: Path) -> None:
+    """Warm the picture to a colour temperature in the row writer (Night Shift).
+
+    iOS applies Night Shift by handing the display driver a colour table; this driver has neither
+    a gamma block in its flip path nor a selector that takes one, so the switch has nothing to act
+    on. Boot-arg fb_night=K builds a per-channel table and every row written to the panel is looked
+    up through it, which is where the scaling already touches every pixel.
+
+    The second half of the change logs every user client call that carries a structure of 512 bytes
+    or more, so the selector that Night Shift (or anything else) uses to push a table shows up in
+    the loader log with its size and first words.
+    """
+    rows = iokit / "MiniFramebufferRows.inc"
+    replace_once(
+        rows,
+        "\treturn at < 0 ? 0 : at > (in - 1) * 256 ? (in - 1) * 256 : at;\n}\n",
+        "\treturn at < 0 ? 0 : at > (in - 1) * 256 ? (in - 1) * 256 : at;\n}\n"
+        "\n"
+        "/*\n"
+        " * fb_night=K: the picture warmed to a colour temperature the way Night Shift does it: a table\n"
+        " * for each channel, looked up as the rows go to the panel. 0 leaves the picture as it is.\n"
+        " */\n"
+        "static TUNABLE(uint32_t, gNight, \"fb_night\", 0);\n"
+        "static uint32_t night_r[256], night_g[256], night_b[256];\n"
+        "static uint32_t night_built;\n"
+        "\n"
+        "static void\n"
+        "night_build(uint32_t kelvin)\n"
+        "{\n"
+        "\tstatic const int32_t tints[][4] = {\n"
+        "\t\t{ 6600, 255, 255, 255 },\n"
+        "\t\t{ 5000, 255, 233, 200 },\n"
+        "\t\t{ 4200, 255, 214, 170 },\n"
+        "\t\t{ 3400, 255, 193, 137 },\n"
+        "\t\t{ 2700, 255, 172, 100 },\n"
+        "\t\t{ 2200, 255, 152, 72 },\n"
+        "\t\t{ 1900, 255, 138, 51 },\n"
+        "\t};\n"
+        "\tint32_t r = 255, g = 255, b = 255;\n"
+        "\n"
+        "\tif (kelvin >= 6600u) {\n"
+        "\t\tkelvin = 6600;\n"
+        "\t}\n"
+        "\tif (kelvin <= 1900u) {\n"
+        "\t\tkelvin = 1900;\n"
+        "\t}\n"
+        "\tfor (unsigned i = 0; i + 1 < sizeof(tints) / sizeof(tints[0]); i++) {\n"
+        "\t\tint32_t span, up;\n"
+        "\n"
+        "\t\tif ((int32_t) kelvin > tints[i][0] || (int32_t) kelvin < tints[i + 1][0]) {\n"
+        "\t\t\tcontinue;\n"
+        "\t\t}\n"
+        "\t\tspan = tints[i][0] - tints[i + 1][0];\n"
+        "\t\tup = (int32_t) kelvin - tints[i + 1][0];\n"
+        "\t\tr = tints[i + 1][1] + (tints[i][1] - tints[i + 1][1]) * up / span;\n"
+        "\t\tg = tints[i + 1][2] + (tints[i][2] - tints[i + 1][2]) * up / span;\n"
+        "\t\tb = tints[i + 1][3] + (tints[i][3] - tints[i + 1][3]) * up / span;\n"
+        "\t\tbreak;\n"
+        "\t}\n"
+        "\tfor (uint32_t i = 0; i < 256; i++) {\n"
+        "\t\tnight_r[i] = (uint32_t) ((int32_t) i * r / 255) << 16;\n"
+        "\t\tnight_g[i] = (uint32_t) ((int32_t) i * g / 255) << 8;\n"
+        "\t\tnight_b[i] = (uint32_t) ((int32_t) i * b / 255);\n"
+        "\t}\n"
+        "\tnight_built = kelvin;\n"
+        "\tIOLog(\"MiniIOMobileFramebuffer: night: %u K, gains %d %d %d of 255\\n\", kelvin, r, g, b);\n"
+        "}\n"
+        "\n"
+        "static inline void\n"
+        "night_row(uint32_t * row, int32_t count)\n"
+        "{\n"
+        "\tuint32_t kelvin = gNight;\n"
+        "\n"
+        "\tif (kelvin == 0 || count <= 0) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tif (kelvin != night_built) {\n"
+        "\t\tnight_build(kelvin);\n"
+        "\t}\n"
+        "\tfor (int32_t i = 0; i < count; i++) {\n"
+        "\t\tuint32_t p = row[i];\n"
+        "\n"
+        "\t\trow[i] = (p & 0xff000000u) | night_r[(p >> 16) & 0xffu] | night_g[(p >> 8) & 0xffu] |\n"
+        "\t\t    night_b[p & 0xffu];\n"
+        "\t}\n"
+        "}\n",
+    )
+    replace_once(
+        rows,
+        "\t\t\tif (out != to) {\n\t\t\t\tmemcpy(to + px0, out + px0, (size_t) sw * 4);\n\t\t\t}\n\t\t\tcontinue;\n",
+        "\t\t\tif (out != to) {\n\t\t\t\tmemcpy(to + px0, out + px0, (size_t) sw * 4);\n\t\t\t}\n"
+        "\t\t\tnight_row(to + px0, sw);\n\t\t\tcontinue;\n",
+    )
+    replace_once(
+        rows,
+        "\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);\n\t\t}\n\t}\n}\n",
+        "\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);\n\t\t}\n"
+        "\t\tnight_row(to + cx0, cx1 - cx0);\n\t}\n}\n",
+    )
+    client = iokit / "MiniFramebufferUserClient.inc"
+    replace_once(
+        client,
+        "\tswitch (selector) {\n\tcase kFBMethodGetDisplaySize:",
+        "\t/* dodge: a call that carries a table (Night Shift, colour remap) is worth seeing. */\n"
+        "\tif (args->structureInputSize >= 512 || args->structureOutputSize >= 512) {\n"
+        "\t\tstatic uint32_t big_calls;\n"
+        "\n"
+        "\t\tif (big_calls < 48) {\n"
+        "\t\t\tconst uint32_t * words = (const uint32_t *) args->structureInput;\n"
+        "\t\t\tchar procname[32] = \"?\";\n"
+        "\n"
+        "\t\t\tbig_calls++;\n"
+        "\t\t\tproc_selfname(procname, sizeof(procname));\n"
+        "\t\t\tIOLog(\"MiniIOMobileFramebuffer: %s[%d] selector %u carries %u in, %u out: %08x %08x %08x %08x\\n\",\n"
+        "\t\t\t    procname, proc_selfpid(), selector, args->structureInputSize,\n"
+        "\t\t\t    args->structureOutputSize, args->structureInputSize >= 16 ? words[0] : 0,\n"
+        "\t\t\t    args->structureInputSize >= 16 ? words[1] : 0,\n"
+        "\t\t\t    args->structureInputSize >= 16 ? words[2] : 0,\n"
+        "\t\t\t    args->structureInputSize >= 16 ? words[3] : 0);\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\n"
+        "\tswitch (selector) {\n"
+        "\tcase kFBMethodGetDisplaySize:",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2 and not (len(sys.argv) in (4, 6) and sys.argv[2] == "--power-source" and
                                   (len(sys.argv) == 4 or sys.argv[4] == "--speaker-source")):
@@ -1773,6 +1900,7 @@ def main() -> int:
     iokit = xfiles / "iokit" / "Kernel"
     patch_ramboot_memory(kdir, repo_root)
     patch_mic_gate(upstream_drivers)
+    patch_night_shift(iokit)
 
     # 0. Copy Synaptics S3910 touch driver and add it to 04-bsd%conf%files.patch
     touch_driver = Path("bsd/dev/dodge/dodge_synaptics.c")
