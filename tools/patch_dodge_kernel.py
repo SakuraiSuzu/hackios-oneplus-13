@@ -1761,16 +1761,15 @@ def patch_mic_gate(upstream_drivers: Path) -> None:
 
 
 def patch_night_shift(iokit: Path) -> None:
-    """Warm the picture to a colour temperature in the row writer (Night Shift).
+    """Colour temperature: the row writer looks every pixel up in a table.
 
-    iOS applies Night Shift by handing the display driver a colour table; this driver has neither
-    a gamma block in its flip path nor a selector that takes one, so the switch has nothing to act
-    on. Boot-arg fb_night=K builds a per-channel table and every row written to the panel is looked
-    up through it, which is where the scaling already touches every pixel.
-
-    The second half of the change logs every user client call that carries a structure of 512 bytes
-    or more, so the selector that Night Shift (or anything else) uses to push a table shows up in
-    the loader log with its size and first words.
+    Two sources feed that table. Boot-arg fb_night=K is a tint of our own, made from seven
+    reference temperatures. Selector 17 is the table iOS hands the display client (a 12-byte
+    header and three channels of 512 16-bit entries, 3084 bytes in all) -- what Night Shift
+    pushes; selector 27 reads it back. The lookup happens where a row is copied out of the
+    surface, never on the panel buffer itself: that buffer is write-combined and a read of it
+    costs about a microsecond a pixel, which is what made the first cut of this patch crawl
+    (51 ms a frame, from 17).
     """
     rows = iokit / "MiniFramebufferRows.inc"
     replace_once(
@@ -1779,15 +1778,19 @@ def patch_night_shift(iokit: Path) -> None:
         "\treturn at < 0 ? 0 : at > (in - 1) * 256 ? (in - 1) * 256 : at;\n}\n"
         "\n"
         "/*\n"
-        " * fb_night=K: the picture warmed to a colour temperature the way Night Shift does it: a table\n"
-        " * for each channel, looked up as the rows go to the panel. 0 leaves the picture as it is.\n"
+        " * A table per channel, 256 entries of packed colour, applied to pixels still in ordinary\n"
+        " * memory. fb_night=K builds one from a temperature; the system's own (Night Shift) arrives\n"
+        " * in the colour table of selector 17 and replaces it. 0 and no table: the picture as it is.\n"
         " */\n"
         "static TUNABLE(uint32_t, gNight, \"fb_night\", 0);\n"
         "static uint32_t night_r[256], night_g[256], night_b[256];\n"
         "static uint32_t night_built;\n"
+        "static uint8_t night_table[12 + 3 * 1024];\n"
+        "static uint32_t night_table_valid;\n"
+        "static uint32_t night_live;\n"
         "\n"
         "static void\n"
-        "night_build(uint32_t kelvin)\n"
+        "night_build_kelvin(uint32_t kelvin)\n"
         "{\n"
         "\tstatic const int32_t tints[][4] = {\n"
         "\t\t{ 6600, 255, 255, 255 },\n"
@@ -1828,42 +1831,185 @@ def patch_night_shift(iokit: Path) -> None:
         "\tIOLog(\"MiniIOMobileFramebuffer: night: %u K, gains %d %d %d of 255\\n\", kelvin, r, g, b);\n"
         "}\n"
         "\n"
-        "static inline void\n"
-        "night_row(uint32_t * row, int32_t count)\n"
+        "/*\n"
+        " * The system's table, sampled down to the 256 levels the picture has: entry i of the panel\n"
+        " * table is 16 bits, ours 8. A table that never leaves 255 is 8-bit wide already.\n"
+        " */\n"
+        "static void\n"
+        "night_build_table(void)\n"
         "{\n"
-        "\tuint32_t kelvin = gNight;\n"
+        "\tuint32_t peak = 0, shift, seen[3][3], hdr[3];\n"
         "\n"
-        "\tif (kelvin == 0 || count <= 0) {\n"
+        "\tfor (unsigned i = 0; i < 3; i++) {\n"
+        "\t\thdr[i] = (uint32_t) night_table[i * 4] | ((uint32_t) night_table[i * 4 + 1] << 8) |\n"
+        "\t\t    ((uint32_t) night_table[i * 4 + 2] << 16) | ((uint32_t) night_table[i * 4 + 3] << 24);\n"
+        "\t}\n"
+        "\n"
+        "\tfor (unsigned c = 0; c < 3; c++) {\n"
+        "\t\tconst uint8_t * blk = night_table + 12 + c * 1024;\n"
+        "\n"
+        "\t\tfor (unsigned i = 0; i < 512; i++) {\n"
+        "\t\t\tuint32_t v = (uint32_t) blk[i * 2] | ((uint32_t) blk[i * 2 + 1] << 8);\n"
+        "\n"
+        "\t\t\tpeak = v > peak ? v : peak;\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tshift = peak > 0xffu ? 8 : 0;\n"
+        "\tfor (unsigned c = 0; c < 3; c++) {\n"
+        "\t\tconst uint8_t * blk = night_table + 12 + c * 1024;\n"
+        "\t\tuint32_t * lvl = c == 0 ? night_r : c == 1 ? night_g : night_b;\n"
+        "\n"
+        "\t\tfor (unsigned i = 0; i < 256; i++) {\n"
+        "\t\t\tuint32_t at = (i * 511u) / 255u;\n"
+        "\t\t\tuint32_t v = (uint32_t) blk[at * 2] | ((uint32_t) blk[at * 2 + 1] << 8);\n"
+        "\n"
+        "\t\t\tv = shift != 0 ? v >> 8 : v;\n"
+        "\t\t\tlvl[i] = v << (c == 0 ? 16 : c == 1 ? 8 : 0);\n"
+        "\t\t}\n"
+        "\t\tseen[c][0] = ((uint32_t) blk[0] | ((uint32_t) blk[1] << 8)) >> shift;\n"
+        "\t\tseen[c][1] = ((uint32_t) blk[510] | ((uint32_t) blk[511] << 8)) >> shift;\n"
+        "\t\tseen[c][2] = ((uint32_t) blk[1022] | ((uint32_t) blk[1023] << 8)) >> shift;\n"
+        "\t}\n"
+        "\tnight_built = 0x80000000u;\n"
+        "\tIOLog(\"MiniIOMobileFramebuffer: night: table header %08x %08x %08x, peak %u, %u-bit\\n\",\n"
+        "\t    hdr[0], hdr[1], hdr[2], peak, shift != 0 ? 16u : 8u);\n"
+        "\tIOLog(\"MiniIOMobileFramebuffer: night: R %u..%u..%u G %u..%u..%u B %u..%u..%u (0, 255, 511)\"\n"
+        "\t    \"\\n\", seen[0][0], seen[0][1], seen[0][2], seen[1][0], seen[1][1], seen[1][2],\n"
+        "\t    seen[2][0], seen[2][1], seen[2][2]);\n"
+        "}\n"
+        "\n"
+        "void\n"
+        "fb_night_set_table(const uint8_t * bytes, uint32_t size)\n"
+        "{\n"
+        "\tif (bytes == NULL || size < sizeof(night_table)) {\n"
         "\t\treturn;\n"
         "\t}\n"
-        "\tif (kelvin != night_built) {\n"
-        "\t\tnight_build(kelvin);\n"
-        "\t}\n"
-        "\tfor (int32_t i = 0; i < count; i++) {\n"
-        "\t\tuint32_t p = row[i];\n"
+        "\tmemcpy(night_table, bytes, sizeof(night_table));\n"
+        "\tnight_table_valid = 1;\n"
+        "\tnight_built = 0;\n"
+        "\tnight_live = 0;\n"
+        "\tIOLog(\"MiniIOMobileFramebuffer: night: the system's table arrived, %u bytes\\n\", size);\n"
+        "}\n"
         "\n"
-        "\t\trow[i] = (p & 0xff000000u) | night_r[(p >> 16) & 0xffu] | night_g[(p >> 8) & 0xffu] |\n"
-        "\t\t    night_b[p & 0xffu];\n"
+        "void\n"
+        "fb_night_get_table(uint8_t * bytes)\n"
+        "{\n"
+        "\tmemcpy(bytes, night_table, sizeof(night_table));\n"
+        "}\n"
+        "\n"
+        "static bool\n"
+        "night_is_on(void)\n"
+        "{\n"
+        "\tif (night_table_valid != 0) {\n"
+        "\t\tif (night_built != 0x80000000u) {\n"
+        "\t\t\tnight_build_table();\n"
+        "\t\t}\n"
+        "\t\tnight_live = 1;\n"
+        "\t\treturn true;\n"
         "\t}\n"
+        "\tif (gNight == 0) {\n"
+        "\t\tnight_live = 0;\n"
+        "\t\treturn false;\n"
+        "\t}\n"
+        "\tif (night_built != gNight) {\n"
+        "\t\tnight_build_kelvin(gNight);\n"
+        "\t}\n"
+        "\tnight_live = 1;\n"
+        "\treturn true;\n"
+        "}\n"
+        "\n"
+        "static inline uint32_t\n"
+        "night_px(uint32_t p)\n"
+        "{\n"
+        "\treturn (p & 0xff000000u) | night_r[(p >> 16) & 0xffu] | night_g[(p >> 8) & 0xffu] |\n"
+        "\t    night_b[p & 0xffu];\n"
         "}\n",
     )
+    # drawRows: the tables are made once a frame, not once a pixel.
     replace_once(
         rows,
-        "\t\t\tif (out != to) {\n\t\t\t\tmemcpy(to + px0, out + px0, (size_t) sw * 4);\n\t\t\t}\n\t\t\tcontinue;\n",
-        "\t\t\tif (out != to) {\n\t\t\t\tmemcpy(to + px0, out + px0, (size_t) sw * 4);\n\t\t\t}\n"
-        "\t\t\tnight_row(to + px0, sw);\n\t\t\tcontinue;\n",
+        "\tbool is_l10r = job->pixelFormat == FOURCC('l', '1', '0', 'r');\n",
+        "\tbool is_l10r = job->pixelFormat == FOURCC('l', '1', '0', 'r');\n"
+        "\n"
+        "\t(void) night_is_on();\n",
     )
+    # the unscaled row: looked up as it is copied out of the surface
     replace_once(
         rows,
-        "\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);\n\t\t}\n\t}\n}\n",
-        "\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);\n\t\t}\n"
-        "\t\tnight_row(to + cx0, cx1 - cx0);\n\t}\n}\n",
+        "\t\t\t\tfor (int32_t x = 0; x < sw; x++) {\n"
+        "\t\t\t\t\tout[px0 + x] = l10r_to_bgra(srcRow[x]);\n"
+        "\t\t\t\t}\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tmemcpy(out + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);\n"
+        "\t\t\t}\n",
+        "\t\t\t\tfor (int32_t x = 0; x < sw; x++) {\n"
+        "\t\t\t\t\tout[px0 + x] = night_live ? night_px(l10r_to_bgra(srcRow[x])) : l10r_to_bgra(srcRow[x]);\n"
+        "\t\t\t\t}\n"
+        "\t\t\t} else if (night_live) {\n"
+        "\t\t\t\tconst uint32_t * srcRow = (const uint32_t *) (pixels + (size_t) (sy + r) * stride) + sx;\n"
+        "\n"
+        "\t\t\t\tfor (int32_t x = 0; x < sw; x++) {\n"
+        "\t\t\t\t\tout[px0 + x] = night_px(srcRow[x]);\n"
+        "\t\t\t\t}\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tmemcpy(out + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);\n"
+        "\t\t\t}\n",
+    )
+    # the scaled row, nearest and l10r
+    replace_once(
+        rows,
+        "\t\t} else if (is_l10r) {\n"
+        "\t\t\tfor (int32_t x = cx0; x < cx1; x++) {\n"
+        "\t\t\t\tout[x] = l10r_to_bgra(from[fColumn[x]]);\n"
+        "\t\t\t}\n"
+        "\t\t} else {\n"
+        "\t\t\tfor (int32_t x = cx0; x < cx1; x++) {\n"
+        "\t\t\t\tout[x] = from[fColumn[x]];\n"
+        "\t\t\t}\n"
+        "\t\t}\n",
+        "\t\t} else if (is_l10r) {\n"
+        "\t\t\tfor (int32_t x = cx0; x < cx1; x++) {\n"
+        "\t\t\t\tuint32_t p = l10r_to_bgra(from[fColumn[x]]);\n"
+        "\n"
+        "\t\t\t\tout[x] = night_live ? night_px(p) : p;\n"
+        "\t\t\t}\n"
+        "\t\t} else {\n"
+        "\t\t\tfor (int32_t x = cx0; x < cx1; x++) {\n"
+        "\t\t\t\tuint32_t p = from[fColumn[x]];\n"
+        "\n"
+        "\t\t\t\tout[x] = night_live ? night_px(p) : p;\n"
+        "\t\t\t}\n"
+        "\t\t}\n",
+    )
+    # a row drawn aside (the island's) goes to the panel through the same lookup
+    replace_once(
+        rows,
+        "\t\tif (out != to) {\n"
+        "\t\t\tmemcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n",
+        "\t\tif (out != to) {\n"
+        "\t\t\tif (night_live) {\n"
+        "\t\t\t\tfor (int32_t x = cx0; x < cx1; x++) {\n"
+        "\t\t\t\t\tto[x] = night_px(out[x]);\n"
+        "\t\t\t\t}\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tmemcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n",
     )
     client = iokit / "MiniFramebufferUserClient.inc"
     replace_once(
         client,
         "\tswitch (selector) {\n\tcase kFBMethodGetDisplaySize:",
-        "\t/* dodge: a call that carries a table (Night Shift, colour remap) is worth seeing. */\n"
+        "\t/* dodge: the colour table of the display (three channels of 512 entries) and a look at\n"
+        "\t * every other call that carries a table-sized structure. */\n"
+        "\textern void fb_night_set_table(const uint8_t *, uint32_t);\n"
+        "\textern void fb_night_get_table(uint8_t *);\n"
+        "\n"
         "\tif (args->structureInputSize >= 512 || args->structureOutputSize >= 512) {\n"
         "\t\tstatic uint32_t big_calls;\n"
         "\n"
@@ -1882,7 +2028,36 @@ def patch_night_shift(iokit: Path) -> None:
         "\t\t}\n"
         "\t}\n"
         "\n"
+        "\t/* dodge: the selectors that could take a colour remap as scalars, not a table. */\n"
+        "\tif (selector == 50 || selector == 55 || selector == 68) {\n"
+        "\t\tstatic uint32_t remap_calls;\n"
+        "\n"
+        "\t\tif (remap_calls < 32) {\n"
+        "\t\t\tremap_calls++;\n"
+        "\t\t\tIOLog(\"MiniIOMobileFramebuffer: remap selector %u: %u in [0x%llx 0x%llx 0x%llx 0x%llx], %u out\\n\",\n"
+        "\t\t\t    selector, args->scalarInputCount, in[0], args->scalarInputCount > 1 ? in[1] : 0,\n"
+        "\t\t\t    args->scalarInputCount > 2 ? in[2] : 0, args->scalarInputCount > 3 ? in[3] : 0,\n"
+        "\t\t\t    args->scalarOutputCount);\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\n"
         "\tswitch (selector) {\n"
+        "\tcase 17:                                        /* set the colour table (Night Shift) */\n"
+        "\t\tif (args->structureInput == NULL || args->structureInputSize < 12 + 3 * 1024) {\n"
+        "\t\t\treturn kIOReturnBadArgument;\n"
+        "\t\t}\n"
+        "\t\tfb_night_set_table((const uint8_t *) args->structureInput, args->structureInputSize);\n"
+        "\t\tfOwner->fAllChangedSeq = ++fOwner->fRowSeq;\n"
+        "\t\treturn kIOReturnSuccess;\n"
+        "\n"
+        "\tcase 27:                                        /* read it back */\n"
+        "\t\tif (args->structureOutput == NULL || args->structureOutputSize < 12 + 3 * 1024) {\n"
+        "\t\t\treturn kIOReturnBadArgument;\n"
+        "\t\t}\n"
+        "\t\tbzero(args->structureOutput, args->structureOutputSize);\n"
+        "\t\tfb_night_get_table((uint8_t *) args->structureOutput);\n"
+        "\t\treturn kIOReturnSuccess;\n"
+        "\n"
         "\tcase kFBMethodGetDisplaySize:",
     )
 
