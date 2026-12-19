@@ -1751,6 +1751,13 @@ def patch_mic_gate(upstream_drivers: Path) -> None:
         "\t\t\t\tif (mic_sweep && mic_hw_prepared && mic_combo_idx + 1 <"
         " (uint32_t)(sizeof(mic_combos) / sizeof(mic_combos[0]))\n",
     )
+    replace_once(
+        mic_c,
+        "\t\tbool active = mic_capture_active();\n",
+        "\t\t/* dodge: with the sweep on, the capture runs even before a client opens\n"
+        "\t\t * the node, so the DMIC binding can be found without user space. */\n"
+        "\t\tbool active = mic_capture_active() || mic_sweep != 0;\n",
+    )
 
 
 def main() -> int:
