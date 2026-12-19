@@ -1654,6 +1654,17 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 \tuint64_t b;
 
 \tif (platform_is_dodge()) {
+\t\t/* The loader's framebuffer stays, but the panel's brightness is still ours:
+\t\t * bring MDSS up, map it (dcs_frames reads INTF1) and start the DCS engine, so
+\t\t * a backlight request reaches the panel as DCS 0x51. Without this the whole
+\t\t * dodge path skipped dcs_start() and every brightness request landed nowhere. */
+\t\tif (gDcs != 0) {
+\t\t\tif (!flip_clocks() || (flip.mdss = ml_io_map(FLIP_MDSS_PHYS, FLIP_MDSS_SIZE)) == 0) {
+\t\t\t\tIOLog("MiniIOMobileFramebuffer: dodge: MDSS clocks or mapping missing, DCS stays off\\n");
+\t\t\t} else {
+\t\t\t\tdcs_start();
+\t\t\t}
+\t\t}
 \t\tif (gDcs || gDim || gDpuScale || gFBIdleProbe || vinfo.v_width != 1440 ||
 \t\t    vinfo.v_rowbytes != 5760 || !dodge_configure_display_buffers(fb, fbBase, bytes, rows)) {
 \t\t\tIOLog("MiniIOMobileFramebuffer: dodge Phase 1: keeping GOP framebuffer (flip/dim/dcs off)\\n");

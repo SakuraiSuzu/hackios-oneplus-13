@@ -145,6 +145,10 @@ dodge_speaker_start(void)
     change(power, "    step_gpr();", """    if (step_gpr() && option("dodge_sound") == 1) {
      extern void annibale_audio_reach_init(void);
      annibale_audio_reach_init();
+     /* The dodge branch of annibale_audio_init() never called the microphone: the
+      * DMIC side follows AudioReach up, and /dev/annibale-mic only appears then. */
+     extern void annibale_mic_init(void);
+     if (option("mic") == 1) annibale_mic_init();
     }""")
     change(power, " return audio_up;", """ return audio_up && !link_failed && !stopping && !glink.broken &&
      glink.channel[CHANNEL_GPR].open && glink.channel[CHANNEL_PMIC].open;""")
