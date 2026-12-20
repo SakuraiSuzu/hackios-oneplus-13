@@ -1799,8 +1799,8 @@ def patch_audio_trace(upstream_drivers: Path) -> None:
         "\tstatic uint32_t writes;\n\n"
         "\tif (writes < 8) {\n"
         "\t\twrites++;\n"
-        "\t\tprintf(\"annibale-audio: write %lld bytes from %s[%d], %u writes so far\\n\",\n"
-        "\t\t    (long long)uio_resid(uio), curproc->p_comm, curproc->p_pid, writes);\n"
+        "\t\tprintf(\"annibale-audio: write %lld bytes, %u writes so far\\n\",\n"
+        "\t\t    (long long)uio_resid(uio), writes);\n"
         "\t}\n\n"
         "\twhile (uio_resid(uio) >= ANNIBALE_AUDIO_FRAME) {",
     )
@@ -1812,7 +1812,7 @@ def patch_audio_trace(upstream_drivers: Path) -> None:
         "\tif (ioctls < 12) {\n"
         "\t\tioctls++;\n"
         "\t\tprintf(\"annibale-audio: ioctl %#lx from %s[%d]\\n\", (unsigned long)command,\n"
-        "\t\t    curproc->p_comm, curproc->p_pid);\n"
+        "\t\t    p != NULL ? p->p_comm : \"?\", p != NULL ? p->p_pid : 0);\n"
         "\t}\n\n"
         "\tif (command != ANNIBALE_AUDIO_SET_VOLUME) {",
     )
