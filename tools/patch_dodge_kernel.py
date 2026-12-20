@@ -1834,8 +1834,7 @@ def patch_iris_trace(upstream_drivers: Path) -> None:
         "\tstatic uint32_t ioctls;\n\n"
         "\tif (ioctls < 32) {\n"
         "\t\tioctls++;\n"
-        "\t\tiris_say(\"ioctl %#lx from %s[%d]\\n\", (unsigned long)cmd,\n"
-        "\t\t    p != NULL ? p->p_comm : \"?\", p != NULL ? p->p_pid : 0);\n"
+        "\t\tiris_say(\"ioctl %#lx from pid %d\\n\", (unsigned long)cmd, iris_caller_pid(p));\n"
         "\t}\n\n",
     )
 
