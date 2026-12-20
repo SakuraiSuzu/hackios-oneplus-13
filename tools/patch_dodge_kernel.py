@@ -1773,11 +1773,8 @@ def patch_audio_trace(upstream_drivers: Path) -> None:
         "static int\naudio_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)\n{\n\treturn 0;\n}\n",
         "static int\naudio_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)\n{\n"
         "\tstatic uint32_t opens;\n\n"
-        "\tif (opens < 16) {\n"
-        "\t\topens++;\n"
-        "\t\tprintf(\"annibale-audio: opened by %s[%d]\\n\", p != NULL ? p->p_comm : \"?\",\n"
-        "\t\t    p != NULL ? p->p_pid : 0);\n"
-        "\t}\n"
+        "\tprintf(\"annibale-audio: open #%u by %s[%d]\\n\", ++opens, p != NULL ? p->p_comm : \"?\",\n"
+        "\t    p != NULL ? p->p_pid : 0);\n"
         "\treturn 0;\n}\n",
     )
     replace_once(
@@ -1785,11 +1782,8 @@ def patch_audio_trace(upstream_drivers: Path) -> None:
         "static int\naudio_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)\n{\n\treturn 0;\n}\n",
         "static int\naudio_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)\n{\n"
         "\tstatic uint32_t closes;\n\n"
-        "\tif (closes < 16) {\n"
-        "\t\tcloses++;\n"
-        "\t\tprintf(\"annibale-audio: closed by %s[%d]\\n\", p != NULL ? p->p_comm : \"?\",\n"
-        "\t\t    p != NULL ? p->p_pid : 0);\n"
-        "\t}\n"
+        "\tprintf(\"annibale-audio: close #%u by %s[%d]\\n\", ++closes, p != NULL ? p->p_comm : \"?\",\n"
+        "\t    p != NULL ? p->p_pid : 0);\n"
         "\treturn 0;\n}\n",
     )
     replace_once(
@@ -1797,8 +1791,7 @@ def patch_audio_trace(upstream_drivers: Path) -> None:
         "\tint16_t frames[CHUNK_FRAMES * ANNIBALE_AUDIO_CHANNELS];\n\tint error = 0;\n\n\twhile (uio_resid(uio) >= ANNIBALE_AUDIO_FRAME) {",
         "\tint16_t frames[CHUNK_FRAMES * ANNIBALE_AUDIO_CHANNELS];\n\tint error = 0;\n"
         "\tstatic uint32_t writes;\n\n"
-        "\tif (writes < 8) {\n"
-        "\t\twrites++;\n"
+        "\tif (++writes <= 3 || (writes % 2000u) == 0) {\n"
         "\t\tprintf(\"annibale-audio: write %lld bytes, %u writes so far\\n\",\n"
         "\t\t    (long long)uio_resid(uio), writes);\n"
         "\t}\n\n"
@@ -1809,10 +1802,9 @@ def patch_audio_trace(upstream_drivers: Path) -> None:
         "\tconst struct annibale_audio_volume *volume = (const struct annibale_audio_volume *)(const void *)data;\n\n\tif (command != ANNIBALE_AUDIO_SET_VOLUME) {",
         "\tconst struct annibale_audio_volume *volume = (const struct annibale_audio_volume *)(const void *)data;\n"
         "\tstatic uint32_t ioctls;\n\n"
-        "\tif (ioctls < 12) {\n"
-        "\t\tioctls++;\n"
-        "\t\tprintf(\"annibale-audio: ioctl %#lx from %s[%d]\\n\", (unsigned long)command,\n"
-        "\t\t    p != NULL ? p->p_comm : \"?\", p != NULL ? p->p_pid : 0);\n"
+        "\tif (++ioctls <= 4 || (ioctls % 50u) == 0) {\n"
+        "\t\tprintf(\"annibale-audio: ioctl %#lx from %s[%d] (%u so far)\\n\", (unsigned long)command,\n"
+        "\t\t    p != NULL ? p->p_comm : \"?\", p != NULL ? p->p_pid : 0, ioctls);\n"
         "\t}\n\n"
         "\tif (command != ANNIBALE_AUDIO_SET_VOLUME) {",
     )
@@ -1857,11 +1849,11 @@ def patch_reach_trace(upstream_drivers: Path) -> None:
     replace_once(
         audio,
         "\tlck_mtx_lock(&audio_lock);\n\tif (!rec_fed && !rec_mic) {\n\t\taudio_record(frames, count);\n\t}\n",
-        "\tstatic uint32_t play_frames, play_lines;\n\n"
+        "\tstatic uint32_t play_frames, play_said;\n\n"
         "\tplay_frames += count;\n"
-        "\tif (play_lines < 30 && play_frames >= (play_lines + 1) * ANNIBALE_AUDIO_RATE) {\n"
-        "\t\tplay_lines++;\n"
-        "\t\tprintf(\"annibale-audio: play %u s, %u frames a write, peak %u, sink %d\\n\", play_lines, count,\n"
+        "\tif (play_frames / ANNIBALE_AUDIO_RATE >= play_said + 5u) {\n"
+        "\t\tplay_said = play_frames / ANNIBALE_AUDIO_RATE;\n"
+        "\t\tprintf(\"annibale-audio: %u s played, %u frames a write, peak %u, sink %d\\n\", play_said, count,\n"
         "\t\t    loudest, audio_sink != NULL);\n"
         "\t}\n"
         "\tlck_mtx_lock(&audio_lock);\n\tif (!rec_fed && !rec_mic) {\n\t\taudio_record(frames, count);\n\t}\n",
@@ -1882,9 +1874,8 @@ def patch_iris_trace(upstream_drivers: Path) -> None:
         "iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, struct proc *p)\n{\n",
         "iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, struct proc *p)\n{\n"
         "\tstatic uint32_t ioctls;\n\n"
-        "\tif (ioctls < 32) {\n"
-        "\t\tioctls++;\n"
-        "\t\tiris_say(\"ioctl %#lx from pid %d\\n\", (unsigned long)cmd, iris_caller_pid(p));\n"
+        "\tif (++ioctls <= 16 || (ioctls % 64u) == 0) {\n"
+        "\t\tiris_say(\"ioctl %#lx from pid %d (%u so far)\\n\", (unsigned long)cmd, iris_caller_pid(p), ioctls);\n"
         "\t}\n\n",
     )
 
