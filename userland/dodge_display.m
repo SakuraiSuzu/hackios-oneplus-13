@@ -4,15 +4,134 @@
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <objc/runtime.h>
+#include <objc/message.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
+
+/*
+ * Night Shift, carried by hand.
+ *
+ * iOS 26 never tells the display driver about it: with the switch on and the slider anywhere the
+ * framebuffer sees no call at all (measured over two boots), so the panel keeps its untouched
+ * colour. CoreBrightness is where the switch and the strength actually live, so backboardd reads
+ * them here and hands the driver a colour temperature through block 78, whose second word 'NSHT'
+ * the kernel patch answers. The driver then tints as it copies rows out of the surface.
+ */
+typedef unsigned int dodge_io_t;
+typedef unsigned int dodge_kern_t;
+
+static dodge_io_t night_connection;
+
+static void
+night_send(uint32_t kelvin)
+{
+	static void *iokit;
+	static void *(*matching)(const char *);
+	static dodge_io_t (*get_matching)(dodge_io_t, void *);
+	static dodge_kern_t (*open_service)(dodge_io_t, unsigned int, unsigned int, dodge_io_t *);
+	static dodge_kern_t (*call_struct)(dodge_io_t, unsigned int, const void *, size_t, void *, size_t *);
+	static dodge_kern_t (*release)(dodge_io_t);
+
+	if (iokit == NULL) {
+		iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+		if (iokit == NULL) return;
+		matching = (void *(*)(const char *))dlsym(iokit, "IOServiceMatching");
+		get_matching = (dodge_io_t (*)(dodge_io_t, void *))dlsym(iokit, "IOServiceGetMatchingService");
+		open_service = (dodge_kern_t (*)(dodge_io_t, unsigned int, unsigned int, dodge_io_t *))
+		    dlsym(iokit, "IOServiceOpen");
+		call_struct = (dodge_kern_t (*)(dodge_io_t, unsigned int, const void *, size_t, void *, size_t *))
+		    dlsym(iokit, "IOConnectCallStructMethod");
+		release = (dodge_kern_t (*)(dodge_io_t))dlsym(iokit, "IOObjectRelease");
+		if (!matching || !get_matching || !open_service || !call_struct || !release) return;
+	}
+	if (night_connection == 0) {
+		void *name = matching("IOMobileFramebuffer");
+		if (name == NULL) return;
+		dodge_io_t service = get_matching(0, name);
+		if (service == 0) return;
+		if (open_service(service, mach_task_self(), 0, &night_connection) != 0) night_connection = 0;
+		release(service);
+		if (night_connection == 0) return;
+	}
+	struct {
+		uint32_t block;
+		uint32_t magic;
+		uint32_t kelvin;
+	} request = { 1, 0x4e534854u, kelvin };
+
+	call_struct(night_connection, 78, &request, sizeof(request), NULL, NULL);
+}
+
+static void *
+night_watch(void *unused)
+{
+	(void)unused;
+	dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
+	Class type = objc_getClass("CBBlueLightClient");
+	if (type == Nil) {
+		printf("night watch: CoreBrightness has no CBBlueLightClient\n");
+		return NULL;
+	}
+	id client = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)((id)type,
+	    sel_registerName("alloc")), sel_registerName("init"));
+	if (client == nil) {
+		printf("night watch: no client\n");
+		return NULL;
+	}
+	SEL status_sel = sel_registerName("getBlueLightStatus:");
+	SEL strength_sel = sel_registerName("getStrength:");
+	bool has_status = [client respondsToSelector:status_sel];
+	bool has_strength = [client respondsToSelector:strength_sel];
+
+	printf("night watch: status=%d strength=%d\n", (int)has_status, (int)has_strength);
+	uint32_t last = 0xffffffffu;
+	for (;;) {
+		sleep(1);
+		int32_t status[10] = { 0 };
+		float strength = 0.5f;
+		bool asked = false;
+
+		if (has_status) {
+			asked = ((BOOL (*)(id, SEL, void *))objc_msgSend)(client, status_sel, status) ? true : false;
+		}
+		if (has_strength) {
+			((BOOL (*)(id, SEL, float *))objc_msgSend)(client, strength_sel, &strength);
+		}
+		bool on = asked && (status[0] & 0xff) != 0;
+		if (strength < 0.0f) strength = 0.0f;
+		if (strength > 1.0f) strength = 1.0f;
+		uint32_t kelvin = on ? (uint32_t)(6500.0f - 3800.0f * strength) : 0u;
+
+		if (kelvin != last) {
+			last = kelvin;
+			night_send(kelvin);
+			printf("night watch: %s %.2f -> %u K (status %d %d %d)\n", on ? "on" : "off",
+			    strength, kelvin, status[0], status[1], status[3]);
+		}
+	}
+	return NULL;
+}
+
+static void
+night_watch_start(void)
+{
+	pthread_t thread;
+
+	if (pthread_create(&thread, NULL, night_watch, NULL) == 0) {
+		pthread_detach(thread);
+	}
+}
 
 @protocol DodgeScreen <NSObject>
 - (BOOL)_isEmbeddedScreen;
@@ -306,6 +425,7 @@ dodge_display_start(void)
 	    display_arg(args, "dodge_direct=1") && display_arg(args, "batt_dsp=4");
 	backboard = !strcmp(name, "backboardd");
 	preferences = !strcmp(name, "Preferences");
+	if (backboard) night_watch_start();
 	if ((springboard || preferences) && timed && display_arg(args, "xfm_log=1") &&
 	    display_arg(args, "gpu_tl=1") && display_arg(args, "gpu_log=1")) {
 		turn_role = springboard ? 1 : 2;
