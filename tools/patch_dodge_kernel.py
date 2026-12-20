@@ -1818,6 +1818,28 @@ def patch_audio_trace(upstream_drivers: Path) -> None:
     )
 
 
+def patch_iris_trace(upstream_drivers: Path) -> None:
+    """Does anything reach /dev/annibale-iris once a video plays?
+
+    The boot that carried vpu35_4v.mbn registered the avc1/hvc1/hev1 decoders, and a Safari
+    playback afterwards left the driver with no session and no log of its own. Log the first
+    ioctls, with the caller, so one playback says whether VideoToolbox ever opened a decode
+    session here or the frames never arrived at this device at all.
+    """
+    iris = upstream_drivers / "annibale_iris.c"
+    replace_once(
+        iris,
+        "iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, struct proc *p)\n{\n",
+        "iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, struct proc *p)\n{\n"
+        "\tstatic uint32_t ioctls;\n\n"
+        "\tif (ioctls < 32) {\n"
+        "\t\tioctls++;\n"
+        "\t\tiris_say(\"ioctl %#lx from %s[%d]\\n\", (unsigned long)cmd,\n"
+        "\t\t    p != NULL ? p->p_comm : \"?\", p != NULL ? p->p_pid : 0);\n"
+        "\t}\n\n",
+    )
+
+
 def patch_night_shift(iokit: Path) -> None:
     """Colour temperature: the row writer looks every pixel up in a table.
 
@@ -2227,6 +2249,7 @@ def main() -> int:
     patch_ramboot_memory(kdir, repo_root)
     patch_mic_gate(upstream_drivers)
     patch_audio_trace(upstream_drivers)
+    patch_iris_trace(upstream_drivers)
     patch_night_shift(iokit)
 
     # 0. Copy Synaptics S3910 touch driver and add it to 04-bsd%conf%files.patch
