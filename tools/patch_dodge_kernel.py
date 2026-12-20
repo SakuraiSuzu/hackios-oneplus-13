@@ -1760,6 +1760,64 @@ def patch_mic_gate(upstream_drivers: Path) -> None:
     )
 
 
+def patch_audio_trace(upstream_drivers: Path) -> None:
+    """Whoever talks to /dev/annibale-audio, and how far it gets.
+
+    iOS is silent in every app, yet the driver has been opened and its volume set to full: the
+    question is whether anyone ever writes PCM. Log the first opens, ioctls and writes so that
+    one boot answers it instead of a guess.
+    """
+    audio = upstream_drivers / "annibale_audio.c"
+    replace_once(
+        audio,
+        "static int\naudio_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)\n{\n\treturn 0;\n}\n",
+        "static int\naudio_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)\n{\n"
+        "\tstatic uint32_t opens;\n\n"
+        "\tif (opens < 16) {\n"
+        "\t\topens++;\n"
+        "\t\tprintf(\"annibale-audio: opened by %s[%d]\\n\", p != NULL ? p->p_comm : \"?\",\n"
+        "\t\t    p != NULL ? p->p_pid : 0);\n"
+        "\t}\n"
+        "\treturn 0;\n}\n",
+    )
+    replace_once(
+        audio,
+        "static int\naudio_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)\n{\n\treturn 0;\n}\n",
+        "static int\naudio_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)\n{\n"
+        "\tstatic uint32_t closes;\n\n"
+        "\tif (closes < 16) {\n"
+        "\t\tcloses++;\n"
+        "\t\tprintf(\"annibale-audio: closed by %s[%d]\\n\", p != NULL ? p->p_comm : \"?\",\n"
+        "\t\t    p != NULL ? p->p_pid : 0);\n"
+        "\t}\n"
+        "\treturn 0;\n}\n",
+    )
+    replace_once(
+        audio,
+        "\tint16_t frames[CHUNK_FRAMES * ANNIBALE_AUDIO_CHANNELS];\n\tint error = 0;\n\n\twhile (uio_resid(uio) >= ANNIBALE_AUDIO_FRAME) {",
+        "\tint16_t frames[CHUNK_FRAMES * ANNIBALE_AUDIO_CHANNELS];\n\tint error = 0;\n"
+        "\tstatic uint32_t writes;\n\n"
+        "\tif (writes < 8) {\n"
+        "\t\twrites++;\n"
+        "\t\tprintf(\"annibale-audio: write %lld bytes from %s[%d], %u writes so far\\n\",\n"
+        "\t\t    (long long)uio_resid(uio), curproc->p_comm, curproc->p_pid, writes);\n"
+        "\t}\n\n"
+        "\twhile (uio_resid(uio) >= ANNIBALE_AUDIO_FRAME) {",
+    )
+    replace_once(
+        audio,
+        "\tconst struct annibale_audio_volume *volume = (const struct annibale_audio_volume *)(const void *)data;\n\n\tif (command != ANNIBALE_AUDIO_SET_VOLUME) {",
+        "\tconst struct annibale_audio_volume *volume = (const struct annibale_audio_volume *)(const void *)data;\n"
+        "\tstatic uint32_t ioctls;\n\n"
+        "\tif (ioctls < 12) {\n"
+        "\t\tioctls++;\n"
+        "\t\tprintf(\"annibale-audio: ioctl %#lx from %s[%d]\\n\", (unsigned long)command,\n"
+        "\t\t    curproc->p_comm, curproc->p_pid);\n"
+        "\t}\n\n"
+        "\tif (command != ANNIBALE_AUDIO_SET_VOLUME) {",
+    )
+
+
 def patch_night_shift(iokit: Path) -> None:
     """Colour temperature: the row writer looks every pixel up in a table.
 
@@ -1788,6 +1846,7 @@ def patch_night_shift(iokit: Path) -> None:
         "static uint8_t night_table[12 + 3 * 1024];\n"
         "static uint32_t night_table_valid;\n"
         "static uint32_t night_live;\n"
+        "static uint32_t night_requested;\n"
         "\n"
         "static void\n"
         "night_build_kelvin(uint32_t kelvin)\n"
@@ -1829,6 +1888,25 @@ def patch_night_shift(iokit: Path) -> None:
         "\t}\n"
         "\tnight_built = kelvin;\n"
         "\tIOLog(\"MiniIOMobileFramebuffer: night: %u K, gains %d %d %d of 255\\n\", kelvin, r, g, b);\n"
+        "}\n"
+        "\n"
+        "/*\n"
+        " * The tint the system asks for at run time (0 = none). iOS 26 never pushes one through the\n"
+        " * panel's table, so the client that follows Night Shift calls this through block 78.\n"
+        " */\n"
+        "void\n"
+        "fb_night_set_kelvin(uint32_t kelvin)\n"
+        "{\n"
+        "\tif (kelvin != 0 && kelvin < 1900u) {\n"
+        "\t\tkelvin = 1900u;\n"
+        "\t}\n"
+        "\tif (kelvin == night_requested) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tnight_requested = kelvin;\n"
+        "\tnight_built = 0;\n"
+        "\tnight_live = 0;\n"
+        "\tIOLog(\"MiniIOMobileFramebuffer: night: asked for %u K\\n\", kelvin);\n"
         "}\n"
         "\n"
         "/*\n"
@@ -1933,12 +2011,14 @@ def patch_night_shift(iokit: Path) -> None:
         "\t\tnight_live = 1;\n"
         "\t\treturn true;\n"
         "\t}\n"
-        "\tif (gNight == 0) {\n"
+        "\tuint32_t want = night_requested != 0 ? night_requested : gNight;\n"
+        "\n"
+        "\tif (want == 0) {\n"
         "\t\tnight_live = 0;\n"
         "\t\treturn false;\n"
         "\t}\n"
-        "\tif (night_built != gNight) {\n"
-        "\t\tnight_build_kelvin(gNight);\n"
+        "\tif (night_built != want) {\n"
+        "\t\tnight_build_kelvin(want);\n"
         "\t}\n"
         "\tnight_live = 1;\n"
         "\treturn true;\n"
@@ -2034,6 +2114,7 @@ def patch_night_shift(iokit: Path) -> None:
         "\t/* dodge: what the picture's colour and the panel's block calls are made of. */\n"
         "\textern void fb_night_set_table(const uint8_t *, uint32_t);\n"
         "\textern void fb_night_get_table(uint8_t *);\n"
+        "\textern void fb_night_set_kelvin(uint32_t);\n"
         "\n"
         "\tif (args->structureInputSize >= 512 || args->structureOutputSize >= 512) {\n"
         "\t\tstatic uint32_t big_calls;\n"
@@ -2070,6 +2151,21 @@ def patch_night_shift(iokit: Path) -> None:
         "\t\t\tIOLog(\"MiniIOMobileFramebuffer: %s block %u in: %08x %08x %08x %08x %08x %08x %08x %08x\\n\",\n"
         "\t\t\t    procname, args->structureInputSize, w[0], w[1], w[2], w[3],\n"
         "\t\t\t    n > 4 ? w[4] : 0, n > 5 ? w[5] : 0, n > 6 ? w[6] : 0, n > 7 ? w[7] : 0);\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\n"
+        "\t/*\n"
+        "\t * Block 78, second word 'NSHT': the colour temperature a client asks for, in kelvin\n"
+        "\t * (0 turns it off). iOS 26 sends nothing when Night Shift is switched, so the display\n"
+        "\t * library reads CoreBrightness itself and hands the value over here.\n"
+        "\t */\n"
+        "\tif (selector == 78 && args->structureInputSize >= 12) {\n"
+        "\t\tconst uint32_t * w = (const uint32_t *) args->structureInput;\n"
+        "\n"
+        "\t\tif (w[1] == 0x4e534854u) {\n"
+        "\t\t\tfb_night_set_kelvin(w[2]);\n"
+        "\t\t\tfOwner->fAllChangedSeq = ++fOwner->fRowSeq;\n"
+        "\t\t\treturn kIOReturnSuccess;\n"
         "\t\t}\n"
         "\t}\n"
         "\n"
@@ -2130,6 +2226,7 @@ def main() -> int:
     iokit = xfiles / "iokit" / "Kernel"
     patch_ramboot_memory(kdir, repo_root)
     patch_mic_gate(upstream_drivers)
+    patch_audio_trace(upstream_drivers)
     patch_night_shift(iokit)
 
     # 0. Copy Synaptics S3910 touch driver and add it to 04-bsd%conf%files.patch
