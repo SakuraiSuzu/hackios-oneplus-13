@@ -1,14 +1,21 @@
-"""Say which process loaded the Iris VideoToolbox plugin.
+"""Say who loaded the Iris VideoToolbox plugin, and who asks the speaker to play.
 
-A decoder that is never asked to create an instance and a plugin that was never
-loaded into the process that decodes look the same in the log, because the
-registration line has no process name. Every line this adds carries the pid and
-the process name, so the two can be told apart.
+Two questions the log could not answer before:
+
+  * a decoder that is never asked to create an instance and a plugin that was
+    never loaded into the process that decodes look the same, because the
+    registration line has no process name;
+  * a HAL that is never started and a HAL that is fed silence look the same,
+    because only the first start of I/O is said, and every line carries no pid.
+
+Every line this adds carries the pid, and the audio side also says every start
+and stop of I/O, so a second audio server (a new pid) can be told from the one
+that came up with the system.
 """
 from pathlib import Path
 import sys
 
-HELPER = '''
+VT_HELPER = '''
 /* dodge: this process's name, for the log (libproc, loaded lazily) */
 static const char *
 iris_plugin_who(void)
@@ -36,17 +43,17 @@ iris_plugin_who(void)
 def change(path: Path, old: str, new: str) -> None:
     text = path.read_text(encoding="utf8")
     if text.count(old) != 1:
-        raise ValueError(f"unexpected Iris anchor in {path.name}: {old[:60]!r}")
+        raise ValueError(f"unexpected anchor in {path.name} ({text.count(old)} hits): {old[:60]!r}")
     path.write_text(text.replace(old, new), encoding="utf8", newline="\n")
 
 
-def patch_inject(inject: Path) -> None:
+def patch_videotoolbox(inject: Path) -> None:
     source = inject / "videotoolbox_iris.c"
     end_of_log = """\t\t(void)write(STDERR_FILENO, line, len);
 \t}
 }
 """
-    change(source, end_of_log, end_of_log + HELPER)
+    change(source, end_of_log, end_of_log + VT_HELPER)
 
     change(
         source,
@@ -75,13 +82,146 @@ def patch_inject(inject: Path) -> None:
 \tregister_iris_videotoolbox_decoders();""",
     )
 
+    # How much of the video actually goes through the VPU: one line every 60 frames, not just the
+    # first one, because a decoder that stops being fed looks exactly like one that was never used.
+    change(
+        source,
+        '''	if (dec->next_tag == 0) {
+\t\tiris_plugin_log("iris_vt[%d]: decode session_id=%u frame_token=%p bytes=%zu\\n",
+\t\t    getpid(), dec->session_id, frame_ref, sample_len);
+\t}
+''',
+        '''	if (dec->next_tag == 0) {
+\t\tiris_plugin_log("iris_vt[%d]: decode session_id=%u frame_token=%p bytes=%zu\\n",
+\t\t    getpid(), dec->session_id, frame_ref, sample_len);
+\t}
+\t{
+\t\t/* dodge: every 60 frames, say the VPU is still being fed */
+\t\tstatic uint32_t frames_fed;
+\t\tif (++frames_fed % 60u == 0u) {
+\t\t\tiris_plugin_log("iris_vt[%d]: %u frames handed to the VPU (session %u, %zu bytes this one)\\n",
+\t\t\t    getpid(), frames_fed, dec->session_id, sample_len);
+\t\t}
+\t}
+''',
+    )
+
+    # Frames dropped by the decoder are the other half of the answer.
+    change(
+        source,
+        """failed:
+\t/* iOS 26 waits for EmitDecodedFrame even after decode_frame returns an error. */""",
+        """failed:
+\t{
+\t\t/* dodge: every 60th dropped frame, say why the frame was dropped */
+\t\tstatic uint32_t frames_dropped;
+\t\tif (++frames_dropped % 60u == 1u) {
+\t\t\tiris_plugin_log("iris_vt[%d]: frame dropped status=%d (%u dropped so far)\\n",
+\t\t\t    getpid(), (int)status, frames_dropped);
+\t\t}
+\t}
+\t/* iOS 26 waits for EmitDecodedFrame even after decode_frame returns an error. */""",
+    )
+
+
+def patch_audio(services: Path) -> None:
+    source = services / "audio_plugin.c"
+
+    # Which audio server is this? The device opened by a second one has to be seen.
+    change(
+        source,
+        '\tsay("annibale: audio: the speaker is with the HAL (%s: %s)\\n", ANNIBALE_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");',
+        '\tsay("annibale: audio[%d]: the speaker is with the HAL (%s: %s)\\n", getpid(), ANNIBALE_AUDIO_DEVICE,\n'
+        '\t    sink < 0 ? strerror(errno) : "open");',
+    )
+
+    # Every start of I/O, not only the first one: the interesting case is the one that never comes.
+    change(
+        source,
+        """start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
+{
+\tstruct device *d = device_of(object);
+
+\tif (d == NULL || object != d->object) {
+\t\treturn kAudioHardwareBadObjectError;
+\t}
+""",
+        """start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32 client)
+{
+\tstruct device *d = device_of(object);
+
+\tsay("annibale: audio[%d]: io start object %u client %u\\n", getpid(), object, client);
+\tif (d == NULL || object != d->object) {
+\t\tsay("annibale: audio[%d]: io start of object %u refused, it is not a device\\n", getpid(), object);
+\t\treturn kAudioHardwareBadObjectError;
+\t}
+""",
+    )
+
+    change(
+        source,
+        """stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
+{
+\tstruct device *d = device_of(object);
+
+\tif (d == NULL || object != d->object) {
+\t\treturn kAudioHardwareBadObjectError;
+\t}
+""",
+        """stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32 client)
+{
+\tstruct device *d = device_of(object);
+
+\tsay("annibale: audio[%d]: io stop object %u client %u\\n", getpid(), object, client);
+\tif (d == NULL || object != d->object) {
+\t\treturn kAudioHardwareBadObjectError;
+\t}
+""",
+    )
+
+    # Is the server calling us at all? One line every five seconds, whatever the content is, because
+    # silence that is being written and a server that never asks look the same in a silent speaker.
+    change(
+        source,
+        """\tconst struct device *d = device_of(stream);
+
+\tif (d == NULL) {
+\t\treturn kAudioHardwareBadObjectError;
+\t}
+""",
+        """\tconst struct device *d = device_of(stream);
+
+\t{
+\t\t/* dodge: every five seconds, say what the server is doing with us */
+\t\tstatic UInt64 last_said;
+\t\tstatic UInt64 cycles;
+\t\tUInt64 now = mach_absolute_time();
+\t\tUInt64 every = (UInt64)(ticks_per_frame * ANNIBALE_AUDIO_RATE * 5.0);
+
+\t\tcycles++;
+\t\tif (last_said == 0 || now - last_said >= every) {
+\t\t\tlast_said = now;
+\t\t\tsay("annibale: audio[%d]: io %llu cycles, %llu frames written, %llu refused, sink %d,"
+\t\t\t    " last object %u stream %u op %u frames %u\\n", getpid(), cycles, written, refused, sink,
+\t\t\t    object, stream, operation, frames);
+\t\t}
+\t}
+\tif (d == NULL) {
+\t\tsay("annibale: audio[%d]: io for stream %u which is not a device\\n", getpid(), stream);
+\t\treturn kAudioHardwareBadObjectError;
+\t}
+""",
+    )
+
 
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
-        print("usage: patch_dodge_trace.py <userland/src/inject>", file=sys.stderr)
+        print("usage: patch_dodge_trace.py <userland/src>", file=sys.stderr)
         return 2
-    patch_inject(Path(argv[1]))
-    print("OnePlus 13 VideoToolbox trace patches applied cleanly")
+    src = Path(argv[1])
+    patch_videotoolbox(src / "inject")
+    patch_audio(src / "services")
+    print("OnePlus 13 VideoToolbox and audio trace patches applied cleanly")
     return 0
 
 
