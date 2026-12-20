@@ -2492,6 +2492,8 @@ annibale_audio_init(void)
 \t\t}
 \t\tannibale_outbox_init();
 \t\tannibale_camera_init();
+\t\t/* dodge: the VPU node must exist, or VideoToolbox never offers 'avc1'/'hvc1' and every video falls back to the software decoder. */
+\t\tannibale_iris_init();
 \t\tannibale_haptic_init();
 \t\tmhi_pcie_init();
 \t\treturn;
