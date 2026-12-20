@@ -135,6 +135,75 @@ def patch_audio(services: Path) -> None:
         '\t    sink < 0 ? strerror(errno) : "open");',
     )
 
+    # Whether anybody ever attaches to the device: an app that plays and a HAL nobody talks to look
+    # the same in a silent speaker, and the two callbacks share one function, so they are split here
+    # to tell an arrival from a departure.
+    change(
+        source,
+        """static OSStatus
+device_client(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object,
+    __unused const AudioServerPlugInClientInfo *client)
+{
+\treturn 0;
+}""",
+        """static const char *
+client_bundle(const AudioServerPlugInClientInfo *client)
+{
+\tconst char *bundle;
+
+\tif (client == NULL || client->mBundleID == NULL) {
+\t\treturn "?";
+\t}
+\tbundle = CFStringGetCStringPtr(client->mBundleID, kCFStringEncodingUTF8);
+\treturn bundle != NULL ? bundle : "?";
+}
+
+static OSStatus
+device_client(__unused AudioServerPlugInDriverRef driver, AudioObjectID object,
+    const AudioServerPlugInClientInfo *client)
+{
+\tsay("annibale: audio[%d]: client %d (%s) arrived at object %u\\n", getpid(),
+\t    client != NULL ? (int)client->mProcessID : -1, client_bundle(client), object);
+\treturn 0;
+}
+
+static OSStatus
+device_client_gone(__unused AudioServerPlugInDriverRef driver, AudioObjectID object,
+    const AudioServerPlugInClientInfo *client)
+{
+\tsay("annibale: audio[%d]: client %d (%s) left object %u\\n", getpid(),
+\t    client != NULL ? (int)client->mProcessID : -1, client_bundle(client), object);
+\treturn 0;
+}""",
+    )
+
+    change(
+        source,
+        "\tNULL, query_interface, add_ref, release, initialize, create_device, destroy_device, device_client, device_client,",
+        "\tNULL, query_interface, add_ref, release, initialize, create_device, destroy_device, device_client, device_client_gone,",
+    )
+
+    # iOS asks whether a device is running *somewhere* as well as whether it is running, and the
+    # answer it gets for "somewhere" decides whether the device may keep a route open. Answering
+    # "no such property" leaves the device looking broken after the first stop of I/O.
+    change(
+        source,
+        "\tkAudioDevicePropertyDeviceIsAlive = 'livn', kAudioDevicePropertyDeviceIsRunning = 'goin',",
+        "\tkAudioDevicePropertyDeviceIsAlive = 'livn', kAudioDevicePropertyDeviceIsRunning = 'goin',\n"
+        "\tkAudioDevicePropertyDeviceIsRunningSomewhere = 'gsrc',",
+    )
+
+    change(
+        source,
+        """\t\tcase kAudioDevicePropertyDeviceIsRunning:
+\t\t\tWORD(d->running != 0);
+\t\t\tbreak;""",
+        """\t\tcase kAudioDevicePropertyDeviceIsRunning:
+\t\tcase kAudioDevicePropertyDeviceIsRunningSomewhere:
+\t\t\tWORD(d->running != 0);
+\t\t\tbreak;""",
+    )
+
     # Every start of I/O, not only the first one: the interesting case is the one that never comes.
     change(
         source,
