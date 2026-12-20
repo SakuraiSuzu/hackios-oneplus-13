@@ -89,6 +89,60 @@ def patch_ramboot_memory(kdir: Path, repo_root: Path) -> None:
     )
 
 
+def patch_ath12k_quiet(kdir: Path) -> None:
+    # A link that hands the driver a frame with an MCS its rate table does not have makes it warn,
+    # and on this card it warns thousands of times a second: 12,651 of the loader log's 18,143 lines
+    # were that one warning, which pushes everything else -- audio, video, the guest's own messages --
+    # out of the window before it can be read. Each distinct message is said three times, then every
+    # thousandth, so a new problem is still seen and a storm is still counted.
+    replace_once(
+        kdir / "wifi" / "lx" / "ath12k" / "lx_pci.c",
+        """void
+__ath12k_warn(struct device *dev, const char *format, ...)
+{
+\tva_list list;
+
+\tva_start(list, format);
+\tdriver_says(" WARNS", format, list, true);
+\tva_end(list);
+}""",
+        """void
+__ath12k_warn(struct device *dev, const char *format, ...)
+{
+\tstruct seen {
+\t\tconst char *format;
+\t\tunsigned count;
+\t};
+\tstatic struct seen seen[8];
+\tstatic unsigned taken;
+\tstruct seen *entry = NULL;
+\tunsigned i;
+\tva_list list;
+
+\tfor (i = 0; i < taken; i++) {
+\t\tif (seen[i].format == format) {
+\t\t\tentry = &seen[i];
+\t\t\tbreak;
+\t\t}
+\t}
+\tif (entry == NULL && taken < sizeof(seen) / sizeof(seen[0])) {
+\t\tentry = &seen[taken++];
+\t\tentry->format = format;
+\t\tentry->count = 0;
+\t}
+\tif (entry != NULL) {
+\t\tentry->count++;
+\t\tif (entry->count > 3 && entry->count % 1000 != 0) {
+\t\t\treturn;
+\t\t}
+\t}
+\tva_start(list, format);
+\tdriver_says(" WARNS", format, list, true);
+\tva_end(list);
+}""",
+    )
+
+
 def patch_gpu_runtime(xfiles: Path, repo_root: Path) -> None:
     gpu = xfiles / "bsd" / "dev" / "adreno8"
     cpp = xfiles / "iokit" / "Kernel" / "AnnibaleGPU.cpp"
@@ -2296,6 +2350,7 @@ def main() -> int:
     upstream_drivers = xfiles / "bsd" / "dev" / "annibale"
     iokit = xfiles / "iokit" / "Kernel"
     patch_ramboot_memory(kdir, repo_root)
+    patch_ath12k_quiet(kdir)
     patch_mic_gate(upstream_drivers)
     patch_audio_trace(upstream_drivers)
     patch_reach_trace(upstream_drivers)
