@@ -1818,6 +1818,56 @@ def patch_audio_trace(upstream_drivers: Path) -> None:
     )
 
 
+def patch_reach_trace(upstream_drivers: Path) -> None:
+    """The sound that reaches the driver, then the sink, then nowhere.
+
+    An earlier boot wrote 11.43 s of PCM with nothing lost by the sink, and nothing was heard.
+    reach_audio_sink() can report a frame taken when it only copied it into a ring that was
+    never allocated, and the feeder can stop for reasons only its own lines show. Log what the
+    sink really took and what the feeder really fed, so one playback separates "no PCM at all"
+    from "PCM fed to the DSP and lost past it".
+    """
+    reach = upstream_drivers / "annibale_audio_reach.c"
+    replace_once(
+        reach,
+        "reach_audio_sink(const int16_t *frames, uint32_t count)\n{\n\tuint32_t taken = 0;\n",
+        "reach_audio_sink(const int16_t *frames, uint32_t count)\n{\n\tuint32_t taken = 0;\n"
+        "\tstatic uint32_t calls;\n\tuint32_t this_call = ++calls;\n\n",
+    )
+    replace_once(
+        reach,
+        "\tif (ring_storage == NULL) {\n\t\treturn count;\n\t}\n",
+        "\tif (ring_storage == NULL) {\n"
+        "\t\tif (this_call <= 4) {\n"
+        "\t\t\tsay(\"sink #%u: %u frames taken nowhere, the ring was never allocated\\n\", this_call, count);\n"
+        "\t\t}\n"
+        "\t\treturn count;\n\t}\n",
+    )
+    replace_once(
+        reach,
+        "\tif (taken > 0) {\n\t\tthread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));\n\t}\n\treturn taken;\n}\n",
+        "\tif (taken > 0) {\n\t\tthread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));\n\t}\n"
+        "\tif (this_call <= 8 || (this_call % 469u) == 0) {\n"
+        "\t\tsay(\"sink #%u: %u in, %u taken, %u frames waiting\\n\", this_call, count, taken,\n"
+        "\t\t    ring_head - ring_tail);\n"
+        "\t}\n"
+        "\treturn taken;\n}\n",
+    )
+    audio = upstream_drivers / "annibale_audio.c"
+    replace_once(
+        audio,
+        "\tlck_mtx_lock(&audio_lock);\n\tif (!rec_fed && !rec_mic) {\n\t\taudio_record(frames, count);\n\t}\n",
+        "\tstatic uint32_t play_frames, play_lines;\n\n"
+        "\tplay_frames += count;\n"
+        "\tif (play_lines < 30 && play_frames >= (play_lines + 1) * ANNIBALE_AUDIO_RATE) {\n"
+        "\t\tplay_lines++;\n"
+        "\t\tprintf(\"annibale-audio: play %u s, %u frames a write, peak %u, sink %d\\n\", play_lines, count,\n"
+        "\t\t    loudest, audio_sink != NULL);\n"
+        "\t}\n"
+        "\tlck_mtx_lock(&audio_lock);\n\tif (!rec_fed && !rec_mic) {\n\t\taudio_record(frames, count);\n\t}\n",
+    )
+
+
 def patch_iris_trace(upstream_drivers: Path) -> None:
     """Does anything reach /dev/annibale-iris once a video plays?
 
@@ -2257,6 +2307,7 @@ def main() -> int:
     patch_ramboot_memory(kdir, repo_root)
     patch_mic_gate(upstream_drivers)
     patch_audio_trace(upstream_drivers)
+    patch_reach_trace(upstream_drivers)
     patch_iris_trace(upstream_drivers)
     patch_night_shift(iokit)
 
