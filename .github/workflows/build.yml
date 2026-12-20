@@ -643,6 +643,7 @@ jobs:
             services=baseline/hackios-xnu-userland/userland/src/services
             mkdir -p "$audio"
             python3 repo/tools/patch_dodge_actuator.py "$services"
+            python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_trace.py" "$services/.."
             xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -fblocks -fno-objc-arc \
               repo/tools/test_dodge_clock.m -framework Foundation -o "$RUNNER_TEMP/test-dodge-clock"
             "$RUNNER_TEMP/test-dodge-clock"
@@ -765,7 +766,6 @@ jobs:
             git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-air-draw.patch"
             python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_metal.py" "$K/tools/userland-driver" "$U/tools/mesa/air"
             python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_camera.py" "$U/userland/src/services"
-            python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_trace.py" "$U/userland/src"
             xcrun --sdk macosx clang -std=gnu11 -O2 -Wall -Wextra -fsanitize=address,undefined \
               -fno-sanitize-recover=all -I"$U/userland/src/services" "$U/userland/src/services/camera_isp.c" \
               "$GITHUB_WORKSPACE/repo/tools/test_dodge_isp.c" -framework CoreVideo -framework CoreFoundation \
