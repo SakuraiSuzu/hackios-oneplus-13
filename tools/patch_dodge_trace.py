@@ -390,6 +390,44 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt3
     )
 
 
+    # Where a start of I/O would come from: what the server does between taking the device and
+    # starting it. The clock it is handed and the operations it announces say how far it got.
+    change(
+        source,
+        "\tFloat64 ticks_per_period = ticks_per_frame * TIMESTAMP_PERIOD;",
+        "\tstatic int asked;\n"
+        "\n"
+        "\tif (asked < 6) {\n"
+        "\t\tasked++;\n"
+        "\t\tsay(\"annibale: audio[%d]: zero time stamp asked (part %d) on object %u\\n\", getpid(), asked, object);\n"
+        "\t}\n"
+        "\tFloat64 ticks_per_period = ticks_per_frame * TIMESTAMP_PERIOD;",
+    )
+
+    change(
+        source,
+        """static OSStatus
+begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, __unused UInt32 client,
+    __unused UInt32 operation, __unused UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle)
+{
+\treturn 0;
+}""",
+        """static OSStatus
+begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, __unused UInt32 client,
+    UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle)
+{
+\tstatic int told;
+
+\tif (told < 4) {
+\t\ttold++;
+\t\tsay(\"annibale: audio[%d]: io operation %u begins or ends, %u frames, object %u\\n\", getpid(), operation,
+\t\t    frames, object);
+\t}
+\treturn 0;
+}""",
+    )
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("usage: patch_dodge_trace.py <userland/src>", file=sys.stderr)
