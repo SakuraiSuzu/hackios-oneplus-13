@@ -321,7 +321,8 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 \t\treturn kAudioHardwareBadObjectError;
 \t}
 """,
-        """start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32 client)
+        """static OSStatus
+start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32 client)
 {
 \tstruct device *d = device_of(object);
 
