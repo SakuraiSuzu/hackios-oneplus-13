@@ -508,31 +508,61 @@ unknown(AudioObjectID object, const AudioObjectPropertyAddress *address)""",
     )
 
 
-    # The questions themselves, in the order they are asked and without de-duplication, for the speaker
-    # and its streams only: a client that arrives, sets the volume and leaves asked one of these and did
-    # not like the answer. Capped, because the boot is chatty and the log is a rolling window.
+    # The questions themselves, in the order they are asked, for the speaker and its streams only: a
+    # client that arrives, sets the volume and leaves asked one of these and did not like the answer.
+    # Twelve of each question per session, and the budget is renewed at every start of I/O, so one
+    # question that the boot asks in a loop cannot eat the room the failure needs.
     change(
         source,
         """static struct value
 property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier)
 {
 \tUInt32 selector = address->mSelector, scope = address->mScope;""",
-        """static void
+        """struct spy_seen {
+\tUInt32 selector, scope, element;
+\tunsigned count;
+};
+
+static struct spy_seen spy_seen[24];
+static unsigned spy_taken, spy_told;
+
+static void
+spy_reset(void)
+{
+\tspy_taken = spy_told = 0;
+}
+
+static void
 spy(AudioObjectID object, const AudioObjectPropertyAddress *address)
 {
-\tstatic unsigned told, rates;
 \tUInt32 selector = address->mSelector;
+\tunsigned i;
+\tstruct spy_seen *e = NULL;
 
-\tif (told >= 600 || (object != 2 && object != 3 && object != 4 && object != 11 && object != 12)) {
+\tif (spy_told >= 1200 || (object != 2 && object != 3 && object != 4 && object != 11)) {
 \t\treturn;
 \t}
-\tif (selector == kAudioDevicePropertyNominalSampleRate && rates++ % 100 != 0) {
+\tfor (i = 0; i < spy_taken; i++) {
+\t\tif (spy_seen[i].selector == selector && spy_seen[i].scope == address->mScope &&
+\t\t    spy_seen[i].element == address->mElement) {
+\t\t\te = &spy_seen[i];
+\t\t\tbreak;
+\t\t}
+\t}
+\tif (e == NULL && spy_taken < sizeof(spy_seen) / sizeof(spy_seen[0])) {
+\t\te = &spy_seen[spy_taken++];
+\t\te->selector = selector;
+\t\te->scope = address->mScope;
+\t\te->element = address->mElement;
+\t\te->count = 0;
+\t}
+\tif (e == NULL || ++e->count > 12) {
 \t\treturn;
 \t}
-\ttold++;
-\tsay(\"annibale: audio[%d]: asks object %u '%c%c%c%c' scope %u elem %u\\n\", getpid(), (unsigned)object,
+\tspy_told++;
+\tsay(\"annibale: audio[%d]: asks object %u '%c%c%c%c' scope %u elem %u (%u)\\n\", getpid(), (unsigned)object,
 \t    (int)(selector >> 24 & 0xff), (int)(selector >> 16 & 0xff), (int)(selector >> 8 & 0xff),
-\t    (int)(selector & 0xff), (unsigned)address->mScope, (unsigned)address->mElement);
+\t    (int)(selector & 0xff), (unsigned)address->mScope, (unsigned)address->mElement, e->count);
 }
 
 static struct value
@@ -549,6 +579,75 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 \tconst struct device *d = device_of(object);
 
 \tspy(object, address);""",
+    )
+
+    # The server is told that the device started and stopped, because it is the server that has to ask
+    # again after a stop; without the word it can sit on a device it believes is still running.
+    change(
+        source,
+        """static OSStatus
+start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32 client)
+{
+\tstruct device *d = device_of(object);""",
+        """static void
+tell_running(struct device *d)
+{
+\tAudioObjectPropertyAddress running_changed[2] = {
+\t\t{ kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal, 0 },
+\t\t{ kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioObjectPropertyScopeGlobal, 0 },
+\t};
+
+\tsay(\"annibale: audio[%d]: running now %u on object %u\\n\", getpid(), d->running, (unsigned)d->object);
+\tif (host != NULL) {
+\t\thost->PropertiesChanged(host, d->object, 2, running_changed);
+\t}
+}
+
+static OSStatus
+start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32 client)
+{
+\tstruct device *d = device_of(object);""",
+    )
+
+    change(
+        source,
+        """\tsay(\"annibale: audio[%d]: io start object %u client %u\\n\", getpid(), object, client);""",
+        """\tspy_reset();
+\tsay(\"annibale: audio[%d]: io start object %u client %u\\n\", getpid(), object, client);""",
+    )
+
+    change(
+        source,
+        """\t\tif (d->object == OBJECT_CODEC) {
+\t\t\tcodec_open();
+\t\t}
+\t}
+\tpthread_mutex_unlock(&lock);
+\treturn 0;
+}""",
+        """\t\tif (d->object == OBJECT_CODEC) {
+\t\t\tcodec_open();
+\t\t}
+\t}
+\tpthread_mutex_unlock(&lock);
+\ttell_running(d);
+\treturn 0;
+}""",
+    )
+
+    change(
+        source,
+        """\t\t}
+\t}
+\tpthread_mutex_unlock(&lock);
+\treturn 0;
+}""",
+        """\t\t}
+\t}
+\tpthread_mutex_unlock(&lock);
+\ttell_running(d);
+\treturn 0;
+}""",
     )
 
 
