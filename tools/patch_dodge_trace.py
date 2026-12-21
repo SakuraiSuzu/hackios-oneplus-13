@@ -239,7 +239,7 @@ note(AudioObjectID object, UInt32 selector)
 \tif (entry == NULL) {
 \t\treturn;
 \t}
-\tif (++entry->count > 4 && entry->count % 200 != 0) {
+\tif (++entry->count > 2 && entry->count % 1000 != 0) {
 \t\treturn;
 \t}
 \tsay("annibale: audio[%d]: object %u asked for '%c%c%c%c' (%u times)\\n", getpid(), object,
@@ -423,6 +423,86 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
 \t\tsay(\"annibale: audio[%d]: io operation %u begins or ends, %u frames, object %u\\n\", getpid(), operation,
 \t\t    frames, object);
 \t}
+\treturn 0;
+}""",
+    )
+
+
+    # What the negotiation actually asks and what it is told, once for each question and answer:
+    # a client that gives up before a start of I/O gives up somewhere in here.
+    change(
+        source,
+        """static OSStatus
+get_property_data_size(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,""",
+        """static void
+trace_call(const char *what, AudioObjectID object, UInt32 selector, long status)
+{
+\tstruct seen {
+\t\tconst char *what;
+\t\tAudioObjectID object;
+\t\tUInt32 selector;
+\t\tlong status;
+\t};
+\tstatic struct seen seen[96];
+\tstatic unsigned count;
+\tunsigned i;
+
+\tfor (i = 0; i < count; i++) {
+\t\tif (seen[i].object == object && seen[i].selector == selector && seen[i].status == status &&
+\t\t    strcmp(seen[i].what, what) == 0) {
+\t\t\treturn;
+\t\t}
+\t}
+\tif (count >= sizeof(seen) / sizeof(seen[0])) {
+\t\treturn;
+\t}
+\tseen[count].what = what;
+\tseen[count].object = object;
+\tseen[count].selector = selector;
+\tseen[count].status = status;
+\tcount++;
+\tsay("annibale: audio[%d]: %s object %u '%c%c%c%c' -> %ld\\n", getpid(), what, (unsigned)object,
+\t    (int)(selector >> 24 & 0xff), (int)(selector >> 16 & 0xff), (int)(selector >> 8 & 0xff),
+\t    (int)(selector & 0xff), status);
+}
+
+static OSStatus
+get_property_data_size(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,""",
+    )
+
+    change(
+        source,
+        """\t*size = property(object, address, qualifier_size, qualifier).size;
+\treturn 0;""",
+        """\t*size = property(object, address, qualifier_size, qualifier).size;
+\ttrace_call("size", object, address->mSelector, (long)*size);
+\treturn 0;""",
+    )
+
+    change(
+        source,
+        """\tpthread_mutex_unlock(&lock);
+\t*size = v.size;
+\treturn 0;
+}""",
+        """\tpthread_mutex_unlock(&lock);
+\t*size = v.size;
+\ttrace_call("data", object, address->mSelector, (long)v.size);
+\treturn 0;
+}""",
+    )
+
+    change(
+        source,
+        """\t\t*settable = address->mSelector == kAudioStreamPropertyIsActive ||
+\t\t    address->mSelector == kAudioStreamPropertyVirtualFormat || address->mSelector == kAudioStreamPropertyPhysicalFormat;
+\t}
+\treturn 0;
+}""",
+        """\t\t*settable = address->mSelector == kAudioStreamPropertyIsActive ||
+\t\t    address->mSelector == kAudioStreamPropertyVirtualFormat || address->mSelector == kAudioStreamPropertyPhysicalFormat;
+\t}
+\ttrace_call("settable", object, address->mSelector, *settable ? 1 : 0);
 \treturn 0;
 }""",
     )
