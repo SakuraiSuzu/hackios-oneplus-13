@@ -432,8 +432,8 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
     # a client that gives up before a start of I/O gives up somewhere in here.
     change(
         source,
-        """static OSStatus
-get_property_data_size(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,""",
+        """static void
+unknown(AudioObjectID object, const AudioObjectPropertyAddress *address)""",
         """static void
 trace_call(const char *what, AudioObjectID object, UInt32 selector, long status)
 {
@@ -466,8 +466,8 @@ trace_call(const char *what, AudioObjectID object, UInt32 selector, long status)
 \t    (int)(selector & 0xff), status);
 }
 
-static OSStatus
-get_property_data_size(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,""",
+static void
+unknown(AudioObjectID object, const AudioObjectPropertyAddress *address)""",
     )
 
     change(
