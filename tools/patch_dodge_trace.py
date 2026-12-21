@@ -207,7 +207,100 @@ device_client_gone(__unused AudioServerPlugInDriverRef driver, AudioObjectID obj
     # Every start of I/O, not only the first one: the interesting case is the one that never comes.
     change(
         source,
-        """start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
+        """static Boolean
+has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused pid_t client,
+    const AudioObjectPropertyAddress *address)
+{""",
+        """static void
+note(AudioObjectID object, UInt32 selector)
+{
+\tstruct asked {
+\t\tAudioObjectID object;
+\t\tUInt32 selector;
+\t\tunsigned count;
+\t};
+\tstatic struct asked asked[40];
+\tstatic unsigned taken;
+\tunsigned i;
+\tstruct asked *entry = NULL;
+
+\tfor (i = 0; i < taken; i++) {
+\t\tif (asked[i].object == object && asked[i].selector == selector) {
+\t\t\tentry = &asked[i];
+\t\t\tbreak;
+\t\t}
+\t}
+\tif (entry == NULL && taken < sizeof(asked) / sizeof(asked[0])) {
+\t\tentry = &asked[taken++];
+\t\tentry->object = object;
+\t\tentry->selector = selector;
+\t\tentry->count = 0;
+\t}
+\tif (entry == NULL) {
+\t\treturn;
+\t}
+\tif (++entry->count > 4 && entry->count % 200 != 0) {
+\t\treturn;
+\t}
+\tsay("annibale: audio[%d]: object %u asked for '%c%c%c%c' (%u times)\\n", getpid(), object,
+\t    (int)(selector >> 24 & 0xff), (int)(selector >> 16 & 0xff), (int)(selector >> 8 & 0xff),
+\t    (int)(selector & 0xff), entry->count);
+}
+
+static Boolean
+has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused pid_t client,
+    const AudioObjectPropertyAddress *address)
+{""",
+    )
+
+    change(
+        source,
+        """\tv = property(object, address, 0, NULL);
+\tif (v.size == 0 && !v.empty) {
+\t\tunknown(object, address);
+\t}
+\treturn v.size != 0 || v.empty;""",
+        """\tv = property(object, address, 0, NULL);
+\tif (v.size == 0 && !v.empty) {
+\t\tunknown(object, address);
+\t}
+\tif (object == OBJECT_SPEAKER) {
+\t\tnote(object, address->mSelector);
+\t}
+\treturn v.size != 0 || v.empty;""",
+    )
+
+    change(
+        source,
+        """\tBoolean settable = false;
+\tbool actuator_handled = false;
+""",
+        """\tBoolean settable = false;
+\tbool actuator_handled = false;
+
+\tsay("annibale: audio[%d]: set of '%c%c%c%c' on object %u by %d, %u bytes\\n", getpid(),
+\t    (int)(address != NULL ? (address->mSelector >> 24) & 0xff : '?'),
+\t    (int)(address != NULL ? (address->mSelector >> 16) & 0xff : '?'),
+\t    (int)(address != NULL ? (address->mSelector >> 8) & 0xff : '?'),
+\t    (int)(address != NULL ? address->mSelector & 0xff : '?'), object, (int)client, size);
+""",
+    )
+
+    change(
+        source,
+        """\t*will_do = operation == kAudioServerPlugInIOOperationReadInput || operation == kAudioServerPlugInIOOperationWriteMix;
+\t*in_place = true;
+\treturn 0;""",
+        """\tsay("annibale: audio[%d]: will do operation %u on object %u for %u\\n", getpid(), operation, object, client);
+\t*will_do = operation == kAudioServerPlugInIOOperationReadInput || operation == kAudioServerPlugInIOOperationWriteMix;
+\t*in_place = true;
+\treturn 0;""",
+    )
+
+    change(
+        source,
+        """static OSStatus
+start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
 {
 \tstruct device *d = device_of(object);
 
