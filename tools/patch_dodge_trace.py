@@ -508,6 +508,50 @@ unknown(AudioObjectID object, const AudioObjectPropertyAddress *address)""",
     )
 
 
+    # The questions themselves, in the order they are asked and without de-duplication, for the speaker
+    # and its streams only: a client that arrives, sets the volume and leaves asked one of these and did
+    # not like the answer. Capped, because the boot is chatty and the log is a rolling window.
+    change(
+        source,
+        """static struct value
+property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier)
+{
+\tUInt32 selector = address->mSelector, scope = address->mScope;""",
+        """static void
+spy(AudioObjectID object, const AudioObjectPropertyAddress *address)
+{
+\tstatic unsigned told, rates;
+\tUInt32 selector = address->mSelector;
+
+\tif (told >= 600 || (object != 2 && object != 3 && object != 4 && object != 11 && object != 12)) {
+\t\treturn;
+\t}
+\tif (selector == kAudioDevicePropertyNominalSampleRate && rates++ % 100 != 0) {
+\t\treturn;
+\t}
+\ttold++;
+\tsay(\"annibale: audio[%d]: asks object %u '%c%c%c%c' scope %u elem %u\\n\", getpid(), (unsigned)object,
+\t    (int)(selector >> 24 & 0xff), (int)(selector >> 16 & 0xff), (int)(selector >> 8 & 0xff),
+\t    (int)(selector & 0xff), (unsigned)address->mScope, (unsigned)address->mElement);
+}
+
+static struct value
+property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier)
+{
+\tUInt32 selector = address->mSelector, scope = address->mScope;""",
+    )
+
+    change(
+        source,
+        """\tUInt32 selector = address->mSelector, scope = address->mScope;
+\tconst struct device *d = device_of(object);""",
+        """\tUInt32 selector = address->mSelector, scope = address->mScope;
+\tconst struct device *d = device_of(object);
+
+\tspy(object, address);""",
+    )
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("usage: patch_dodge_trace.py <userland/src>", file=sys.stderr)
