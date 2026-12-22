@@ -124,6 +124,27 @@ dodge_speaker_start(void)
            "\t\t\t\treturn false;")
     change(amp, "\tif (!get(a, AW_SYSST, status)) {\n\t\treturn true;",
            "\tif (!get(a, AW_SYSST, status)) {\n\t\t*status = 0xffff;\n\t\treturn true;")
+    # R34: one unanswered read of a configuration register powered both
+    # amplifiers down mid-start (0x08 <- 0x45d0 NOT READ BACK) while 0x04
+    # answered in the same breath. A single NACK is not a fault: retry the
+    # read before giving up on the pair.
+    change(amp, """\tif (!register_read(a->address, reg, &after)) {
+\t\tsay("speaker: the amplifier %s: %#04x <- %#06x, NOT READ BACK\\n", a->where, reg, value);
+\t\tpower_down_now("amplifier readback failed");
+\t\treturn false;
+\t}""", """\tif (!register_read(a->address, reg, &after)) {
+\t\tunsigned retried;
+\t\tfor (retried = 0; retried < 4; retried++) {
+\t\t\tspin_us(500);
+\t\t\tif (register_read(a->address, reg, &after)) break;
+\t\t}
+\t\tsay("speaker: the amplifier %s: %#04x <- %#06x, %s (%u retries)\\n", a->where, reg, value,
+\t\t    retried < 4 ? "the read answered again" : "NOT READ BACK", retried);
+\t\tif (retried == 4) {
+\t\t\tpower_down_now("amplifier readback failed");
+\t\t\treturn false;
+\t\t}
+\t}""")
     change(amp, """\t\tsay("speaker: the amplifier %s: 0x04 <- %#06x, reads %#06x\\n", a->where, value, after);
 \t\ta->started = false;""", """\t\tsay("speaker: the amplifier %s: 0x04 <- %#06x, reads %#06x\\n", a->where, value, after);
 \t\tuint16_t down = SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE;
@@ -199,12 +220,19 @@ static const uint8_t *dodge_acf;
 static bool dodge_power(bool on)
 {
 \tif (!on) { dodge_speaker_stop(); return true; }
-\tif (!annibale_adsp_gpr_ready() || !dodge_speaker_start() || !dodge_speaker_healthy()) {
+\t/* A refused start leaves both amplifiers powered down and the driver
+\t * "broken"; prepare() is the only way back. One transient NACK on the
+\t * I2C bus used to end playback for the rest of the boot. */
+\tfor (unsigned attempt = 0; attempt < 3; attempt++) {
+\t\tif (!annibale_adsp_gpr_ready()) break;
+\t\tif (dodge_speaker_start() && dodge_speaker_healthy()) return true;
 \t\tdodge_speaker_stop();
-\t\t__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
-\t\treturn false;
+\t\tif (attempt == 2) break;
+\t\tsay("OnePlus speaker startup refused; resetting the pair and trying again\\n");
+\t\tif (!dodge_speaker_prepare(dodge_acf, 1792)) break;
 \t}
-\treturn true;
+\t__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+\treturn false;
 }
 
 struct gpr_pkt {""")
