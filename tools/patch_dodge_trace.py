@@ -650,6 +650,40 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt3
 }""",
     )
 
+    # The clock the server is handed must not run backwards across a stop of I/O. A second start
+    # that re-anchored periods to 0 handed the server a sample time that went from (say) 109k
+    # frames back to 0, and the mix engine answered by feeding silence to the speaker. Carry the
+    # sample time already handed out forward, so the clock only ever advances.
+    change(
+        source,
+        "\tUInt64 periods;                 /* whole timestamp periods since */\n"
+        "\tUInt64 seed;                    /* changes whenever StartIO establishes a new time line */\n"
+        "};",
+        "\tUInt64 periods;                 /* whole timestamp periods since */\n"
+        "\tUInt64 seed;                    /* changes whenever StartIO establishes a new time line */\n"
+        "\tFloat64 carried;                /* sample time handed out before this start of I/O */\n"
+        "};",
+    )
+
+    change(
+        source,
+        "\tif (d->running++ == 0) {\n"
+        "\t\td->anchor = mach_absolute_time();\n"
+        "\t\td->periods = 0;\n"
+        "\t\td->seed++;",
+        "\tif (d->running++ == 0) {\n"
+        "\t\td->carried += (Float64)d->periods * TIMESTAMP_PERIOD;\n"
+        "\t\td->anchor = mach_absolute_time();\n"
+        "\t\td->periods = 0;\n"
+        "\t\td->seed++;",
+    )
+
+    change(
+        source,
+        "\t*sample_time = (Float64)d->periods * TIMESTAMP_PERIOD;",
+        "\t*sample_time = d->carried + (Float64)d->periods * TIMESTAMP_PERIOD;",
+    )
+
 
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
