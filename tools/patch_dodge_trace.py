@@ -665,23 +665,40 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt3
         "};",
     )
 
+    # Roll the played periods into carried when the last client stops, not when the
+    # next one starts: at StartIO the periods count still covers the idle gap, so
+    # carrying it there hands out phantom frames and lets sample_time run ahead of
+    # the device. Only frames actually written while running belong in carried.
     change(
         source,
-        "\tif (d->running++ == 0) {\n"
-        "\t\td->anchor = mach_absolute_time();\n"
-        "\t\td->periods = 0;\n"
-        "\t\td->seed++;",
-        "\tif (d->running++ == 0) {\n"
+        "\tif (d->running != 0 && --d->running == 0) {\n"
+        "\t\tif (d->object == OBJECT_CODEC) {",
+        "\tif (d->running != 0 && --d->running == 0) {\n"
         "\t\td->carried += (Float64)d->periods * TIMESTAMP_PERIOD;\n"
-        "\t\td->anchor = mach_absolute_time();\n"
         "\t\td->periods = 0;\n"
-        "\t\td->seed++;",
+        "\t\tif (d->object == OBJECT_CODEC) {",
     )
 
     change(
         source,
         "\t*sample_time = (Float64)d->periods * TIMESTAMP_PERIOD;",
         "\t*sample_time = d->carried + (Float64)d->periods * TIMESTAMP_PERIOD;",
+    )
+
+    # While nothing is running, freeze the frame clock instead of advancing periods
+    # over the idle gap (that would feed phantom frames back into sample_time).
+    change(
+        source,
+        "\t} else if (now > d->anchor && ticks_per_period > 0.0) {",
+        "\t} else if (d->running > 0 && now > d->anchor && ticks_per_period > 0.0) {",
+    )
+
+    # host_time must keep advancing even while the frame clock is frozen, otherwise
+    # the anchor + frozen periods expression steps back to the last start time.
+    change(
+        source,
+        "\t*host_time = d->anchor + (UInt64)((Float64)d->periods * ticks_per_period);",
+        "\t*host_time = now;",
     )
 
 
